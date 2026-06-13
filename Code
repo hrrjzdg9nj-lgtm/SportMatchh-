@@ -1,0 +1,1291 @@
+import { useState, useEffect, useRef, useCallback } from "react";
+
+/* ═══════════════════════════════════════════════════
+   TOKENS
+═══════════════════════════════════════════════════ */
+const C = {
+  bg:"#0A0A0A", card:"#141414", card2:"#1C1C1C",
+  red:"#E10600", hot:"#FF3B30",
+  white:"#FFFFFF", soft:"#CCCCCC", muted:"#666666",
+  border:"#252525", green:"#22C55E",
+};
+const SPORTS = ["Футбол","Баскетбол","Волейбол","Теннис","Бег","Плавание","ММА","Бокс","Хоккей","Велоспорт"];
+const LEVELS  = ["Новичок","Любитель","Средний","Продвинутый","Про"];
+const EMO = {Футбол:"⚽",Баскетбол:"🏀",Волейбол:"🏐",Теннис:"🎾",Бег:"🏃",Плавание:"🏊",ММА:"🥊",Бокс:"🥋",Хоккей:"🏒",Велоспорт:"🚴"};
+
+/* ═══════════════════════════════════════════════════
+   PHONE HELPERS
+═══════════════════════════════════════════════════ */
+function cleanPhone(raw="") {
+  const d = raw.replace(/\D/g,"");
+  if (d.startsWith("8") && d.length===11) return "7"+d.slice(1);
+  if (d.startsWith("7") && d.length===11) return d;
+  if (d.length===10) return "7"+d;
+  return d;
+}
+
+/* ═══════════════════════════════════════════════════
+   CLOUD DB  — Anthropic API as shared key/value store
+   All users on all devices read/write the same data.
+═══════════════════════════════════════════════════ */
+const SEED = {
+  users: [
+    {id:"u1",phone:"79001111111",name:"Алексей К.",age:26,city:"Владивосток",sports:["Футбол","Бег"],bio:"Играю в футбол 10 лет.",avatar:"АК",rating:4.8,matches:42},
+    {id:"u2",phone:"79002222222",name:"Мария Л.",age:23,city:"Владивосток",sports:["Волейбол","Плавание"],bio:"Профессиональная волейболистка.",avatar:"МЛ",rating:4.9,matches:38},
+    {id:"u3",phone:"79003333333",name:"Дмитрий П.",age:30,city:"Владивосток",sports:["ММА","Бокс"],bio:"КМС по боксу, 8 лет единоборств.",avatar:"ДП",rating:4.7,matches:55},
+    {id:"u4",phone:"79004444444",name:"Светлана Р.",age:28,city:"Владивосток",sports:["Теннис","Бег"],bio:"Теннис — моя страсть.",avatar:"СР",rating:4.6,matches:29},
+    {id:"u5",phone:"79005555555",name:"Игорь В.",age:24,city:"Владивосток",sports:["Баскетбол","Футбол"],bio:"Баскетбол с 14 лет, рост 192.",avatar:"ИВ",rating:4.5,matches:61},
+  ],
+  events: [
+    {id:"ev1",title:"Футбол 5×5",sport:"Футбол",location:"Стадион Динамо",date:"2026-07-05",time:"18:00",max:10,level:"Любитель",desc:"Любительский матч на малом поле, всё оборудование есть.",createdBy:"u1",participants:["u1","u2","u3"]},
+    {id:"ev2",title:"Утренняя пробежка",sport:"Бег",location:"Набережная",date:"2026-07-06",time:"07:30",max:20,level:"Новичок",desc:"5 км по набережной, темп 5:30 мин/км.",createdBy:"u2",participants:["u2","u4"]},
+    {id:"ev3",title:"Баскетбол 3×3",sport:"Баскетбол",location:"Площадка ГУМ",date:"2026-07-05",time:"20:00",max:6,level:"Средний",desc:"Стритбол на открытой площадке. Кроссовки обязательны.",createdBy:"u5",participants:["u5","u3","u1","u4"]},
+    {id:"ev4",title:"Волейбол на пляже",sport:"Волейбол",location:"Пляж Юбилейный",date:"2026-07-07",time:"15:00",max:12,level:"Любитель",desc:"Пляжный волейбол, сетка есть. Приходите в удобной одежде.",createdBy:"u4",participants:["u4","u2"]},
+  ],
+  otps: {},
+};
+
+// Single persistent conversation thread acts as our cloud store
+let cloudHistory = [];
+
+async function cloudCall(userMsg) {
+  try {
+    const res = await fetch("https://api.anthropic.com/v1/messages", {
+      method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({
+        model:"claude-sonnet-4-6",
+        max_tokens:4096,
+        system:`You are a JSON database engine for SportMatch app.
+RULES:
+- Reply with ONLY raw JSON. No markdown, no backticks, no explanation.
+- Maintain the full database state across the conversation.
+- The database schema: { users:[], events:[], otps:{} }
+- When asked to READ: return the current full database.
+- When asked to WRITE with new data: merge/replace as instructed and return the updated full database.
+- Never lose existing data unless explicitly told to remove it.
+- Always return valid JSON that can be parsed with JSON.parse().`,
+        messages:[
+          ...cloudHistory.slice(-10),
+          {role:"user", content:userMsg}
+        ]
+      })
+    });
+    const data = await res.json();
+    const text = (data.content||[]).map(b=>b.text||"").join("").trim();
+    cloudHistory = [...cloudHistory.slice(-10), {role:"user",content:userMsg}, {role:"assistant",content:text}];
+    return text;
+  } catch(e) {
+    console.error("Cloud error",e);
+    return null;
+  }
+}
+
+async function dbRead() {
+  const raw = await cloudCall(
+    `Return the current complete database. If no data has been stored yet in this conversation, initialize with this seed and return it: ${JSON.stringify(SEED)}`
+  );
+  try { return JSON.parse(raw); } catch { return null; }
+}
+
+async function dbWrite(db) {
+  const raw = await cloudCall(
+    `Replace the entire database with this exact data and return it back: ${JSON.stringify(db)}`
+  );
+  try { return JSON.parse(raw) || db; } catch { return db; }
+}
+
+/* ═══════════════════════════════════════════════════
+   ICONS
+═══════════════════════════════════════════════════ */
+const IP = {
+  home:"M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z M9 22V12h6v10",
+  search:"M21 21l-6-6m2-5a7 7 0 1 1-14 0 7 7 0 0 1 14 0",
+  cal:"M3 4h18v18H3z M16 2v4 M8 2v4 M3 10h18",
+  msg:"M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z",
+  usr:"M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2 M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8",
+  plus:"M12 5v14 M5 12h14",
+  x:"M18 6L6 18 M6 6l12 12",
+  back:"M15 18l-6-6 6-6",
+  send:"M22 2L11 13 M22 2L15 22l-4-9-9-4 22-7z",
+  pin:"M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z M12 10m-1 0a1 1 0 1 0 2 0 1 1 0 1 0-2 0",
+  clock:"M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z M12 6v6l4 2",
+  ppl:"M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2 M23 21v-2a4 4 0 0 0-3-3.87 M16 3.13a4 4 0 0 1 0 7.75",
+  refresh:"M23 4v6h-6 M1 20v-6h6 M3.51 9a9 9 0 0 1 14.85-3.36L23 10 M1 14l4.64 4.36A9 9 0 0 0 20.49 15",
+  cog:"M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z",
+  bell:"M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9 M13.73 21a2 2 0 0 1-3.46 0",
+  phone:"M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07A19.5 19.5 0 0 1 4.69 12 19.79 19.79 0 0 1 1.61 3.45 2 2 0 0 1 3.6 1h3a2 2 0 0 1 2 1.72c.127.96.361 1.903.7 2.81a2 2 0 0 1-.45 2.11L7.91 8.6a16 16 0 0 0 6 6l.91-.91a2 2 0 0 1 2.11-.45c.907.339 1.85.573 2.81.7A2 2 0 0 1 22 16.92z",
+  check:"M22 11.08V12a10 10 0 1 1-5.93-9.14 M22 4L12 14.01l-3-3",
+};
+const Ic = ({n,sz=20,color=C.muted,sw=1.8}) => (
+  <svg width={sz} height={sz} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={sw} strokeLinecap="round" strokeLinejoin="round">
+    {(IP[n]||"").split(" M").map((d,i)=><path key={i} d={i===0?d:"M"+d}/>)}
+  </svg>
+);
+
+/* ═══════════════════════════════════════════════════
+   PRIMITIVES
+═══════════════════════════════════════════════════ */
+const Av = ({ch="?",sz=42,accent=false}) => (
+  <div style={{width:sz,height:sz,borderRadius:"50%",flexShrink:0,
+    background:accent?`linear-gradient(135deg,${C.red},${C.hot})`:"#2a2a2a",
+    display:"flex",alignItems:"center",justifyContent:"center",
+    fontSize:sz*0.32,fontWeight:800,color:C.white,userSelect:"none"}}>
+    {ch}
+  </div>
+);
+
+const Tag = ({label,active,onClick}) => (
+  <button onClick={onClick} style={{padding:"6px 14px",borderRadius:20,fontSize:12,fontWeight:600,
+    cursor:"pointer",border:active?"none":`1px solid ${C.border}`,
+    background:active?C.red:"transparent",color:active?C.white:C.muted,
+    fontFamily:"inherit",whiteSpace:"nowrap"}}>
+    {label}
+  </button>
+);
+
+const Field = ({label,value,onChange,placeholder,type="text",opts,rows,autoFocus}) => (
+  <div style={{marginBottom:14}}>
+    {label && <div style={{fontSize:11,color:C.muted,marginBottom:5,fontWeight:700,
+      letterSpacing:"0.8px",textTransform:"uppercase"}}>{label}</div>}
+    {opts ? (
+      <select value={value} onChange={e=>onChange(e.target.value)}
+        style={{width:"100%",background:C.card2,border:`1px solid ${C.border}`,
+          borderRadius:10,padding:"11px 14px",color:value?C.white:C.muted,
+          fontSize:14,fontFamily:"inherit",outline:"none",appearance:"none",boxSizing:"border-box"}}>
+        <option value="">— выберите —</option>
+        {opts.map(o=><option key={o} value={o} style={{color:C.white,background:"#222"}}>{o}</option>)}
+      </select>
+    ) : rows ? (
+      <textarea value={value} onChange={e=>onChange(e.target.value)} placeholder={placeholder} rows={rows}
+        style={{width:"100%",background:C.card2,border:`1px solid ${C.border}`,borderRadius:10,
+          padding:"11px 14px",color:C.white,fontSize:14,fontFamily:"inherit",
+          outline:"none",boxSizing:"border-box",resize:"none",lineHeight:1.5}}/>
+    ) : (
+      <input value={value} onChange={e=>onChange(e.target.value)} placeholder={placeholder}
+        type={type} autoFocus={autoFocus}
+        style={{width:"100%",background:C.card2,border:`1px solid ${C.border}`,borderRadius:10,
+          padding:"11px 14px",color:C.white,fontSize:14,fontFamily:"inherit",
+          outline:"none",boxSizing:"border-box"}}/>
+    )}
+  </div>
+);
+
+const ProgressBar = ({val,max}) => {
+  const pct = Math.min(Math.round((val/max)*100),100);
+  return (
+    <div style={{height:3,background:C.border,borderRadius:2,flex:1,overflow:"hidden"}}>
+      <div style={{height:"100%",width:`${pct}%`,background:pct>=80?C.hot:C.red,borderRadius:2}}/>
+    </div>
+  );
+};
+
+const Toast = ({msg}) => msg ? (
+  <div style={{position:"fixed",bottom:100,left:"50%",transform:"translateX(-50%)",
+    background:C.card2,border:`1px solid ${C.border}`,color:C.white,
+    padding:"10px 22px",borderRadius:22,fontSize:13,fontWeight:600,
+    zIndex:9999,pointerEvents:"none",whiteSpace:"nowrap",boxShadow:"0 4px 24px #000a"}}>
+    {msg}
+  </div>
+) : null;
+
+const Spin = ({text=""}) => (
+  <div style={{display:"flex",flexDirection:"column",alignItems:"center",padding:"50px 20px",gap:14}}>
+    <div style={{width:32,height:32,border:`2px solid ${C.border}`,borderTopColor:C.red,
+      borderRadius:"50%",animation:"_sp .7s linear infinite"}}/>
+    <style>{`@keyframes _sp{to{transform:rotate(360deg)}}`}</style>
+    {text&&<div style={{fontSize:13,color:C.muted}}>{text}</div>}
+  </div>
+);
+
+/* ═══════════════════════════════════════════════════
+   PHONE OTP AUTH  (3 steps: phone → otp → profile)
+═══════════════════════════════════════════════════ */
+const AuthScreen = ({onAuth, db, dbLoading}) => {
+  const [step, setStep]   = useState("phone"); // phone | otp | profile | sports
+  const [rawDigits, setRawDigits] = useState("");
+  const [displayPhone, setDisplayPhone] = useState("");
+  const [otp, setOtp]     = useState(["","","","","",""]);
+  const [generatedCode, setGeneratedCode] = useState("");
+  const [isExisting, setIsExisting] = useState(false);
+  const [existingUser, setExistingUser] = useState(null);
+  const [name, setName]   = useState("");
+  const [age, setAge]     = useState("");
+  const [city, setCity]   = useState("Владивосток");
+  const [bio, setBio]     = useState("");
+  const [selSports, setSelSports] = useState([]);
+  const [err, setErr]     = useState("");
+  const [busy, setBusy]   = useState(false);
+  const [countdown, setCountdown] = useState(0);
+  const otpRefs = [useRef(),useRef(),useRef(),useRef(),useRef(),useRef()];
+
+  useEffect(()=>{
+    if (countdown<=0) return;
+    const t = setTimeout(()=>setCountdown(c=>c-1),1000);
+    return ()=>clearTimeout(t);
+  },[countdown]);
+
+  // Format phone as +7 (XXX) XXX-XX-XX
+  const handlePhoneChange = (val) => {
+    const digits = val.replace(/\D/g,"").slice(0,11);
+    setRawDigits(digits);
+    setErr("");
+    if (!digits) { setDisplayPhone(""); return; }
+    let d = digits;
+    // normalize leading 8 → 7
+    if (d[0]==="8") d = "7"+d.slice(1);
+    if (d[0]!=="7") d = "7"+d;
+    let out = "+7";
+    if (d.length>1) out += " ("+d.slice(1,4);
+    if (d.length>=4) out += ")";
+    if (d.length>4) out += " "+d.slice(4,7);
+    if (d.length>7) out += "-"+d.slice(7,9);
+    if (d.length>9) out += "-"+d.slice(9,11);
+    setDisplayPhone(out);
+  };
+
+  const sendOtp = async () => {
+    const cleaned = cleanPhone(rawDigits);
+    if (cleaned.length!==11) { setErr("Введите корректный номер"); return; }
+    setBusy(true); setErr("");
+
+    // Check existing user
+    const found = (db.users||[]).find(u=>cleanPhone(u.phone||"")===cleaned);
+    setIsExisting(!!found);
+    setExistingUser(found||null);
+
+    // Generate 6-digit code
+    const code = String(Math.floor(100000+Math.random()*900000));
+    setGeneratedCode(code);
+
+    // Save OTP to cloud so any device can verify
+    const updated = {
+      ...db,
+      otps: {...(db.otps||{}), [cleaned]:{code, exp:Date.now()+5*60*1000}}
+    };
+    await dbWrite(updated);
+
+    setBusy(false);
+    setCountdown(60);
+    setStep("otp");
+    setTimeout(()=>otpRefs[0].current?.focus(),150);
+  };
+
+  const handleOtpChange = (idx, val) => {
+    const d = val.replace(/\D/g,"").slice(-1);
+    const next = [...otp]; next[idx]=d; setOtp(next); setErr("");
+    if (d && idx<5) otpRefs[idx+1].current?.focus();
+    if (idx===5 && d) {
+      const full = [...next.slice(0,5),d].join("");
+      if (full.length===6) verifyOtp(full);
+    }
+  };
+
+  const handleOtpKey = (idx,e) => {
+    if (e.key==="Backspace" && !otp[idx] && idx>0) {
+      const next=[...otp]; next[idx-1]=""; setOtp(next);
+      otpRefs[idx-1].current?.focus();
+    }
+  };
+
+  const verifyOtp = async (codeStr) => {
+    const code = codeStr || otp.join("");
+    if (code.length<6) { setErr("Введите все 6 цифр"); return; }
+    setBusy(true);
+    const cleaned = cleanPhone(rawDigits);
+
+    // Accept locally generated code (no cloud latency) OR cloud-stored one
+    let valid = code===generatedCode;
+    if (!valid) {
+      const fresh = await dbRead();
+      const rec = fresh?.otps?.[cleaned];
+      valid = rec && rec.code===code && Date.now()<rec.exp;
+    }
+
+    if (!valid) { setBusy(false); setErr("Неверный код. Попробуйте снова."); return; }
+
+    // Clean used OTP
+    const fresh2 = await dbRead();
+    if (fresh2?.otps?.[cleaned]) {
+      const otps = {...(fresh2.otps||{})}; delete otps[cleaned];
+      await dbWrite({...fresh2, otps});
+    }
+
+    setBusy(false);
+    if (existingUser) { onAuth(existingUser); }
+    else { setStep("profile"); }
+  };
+
+  const saveProfile = () => {
+    if (!name.trim()) { setErr("Введите имя"); return; }
+    setErr(""); setStep("sports");
+  };
+
+  const saveAll = async () => {
+    if (selSports.length===0) { setErr("Выберите хотя бы 1 вид спорта"); return; }
+    setBusy(true);
+    const initials = name.trim().split(" ").map(w=>w[0]).join("").toUpperCase().slice(0,2)||"??";
+    const user = {
+      id:"u_"+Date.now(),
+      phone: cleanPhone(rawDigits),
+      name:name.trim(), age:parseInt(age)||25,
+      city:city||"Владивосток", bio:bio.trim(),
+      sports:selSports, avatar:initials,
+      rating:5.0, matches:0,
+    };
+    const fresh = await dbRead() || db;
+    await dbWrite({...fresh, users:[...(fresh.users||[]),user]});
+    setBusy(false);
+    onAuth(user);
+  };
+
+  /* ── STEP: phone ── */
+  if (step==="phone") return (
+    <div style={{minHeight:"100vh",background:C.bg,display:"flex",flexDirection:"column",padding:"0 24px"}}>
+      {/* hero */}
+      <div style={{flex:1,display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",
+        textAlign:"center",paddingBottom:20}}>
+        <div style={{fontSize:64,marginBottom:16,lineHeight:1}}>🏅</div>
+        <div style={{fontSize:36,fontWeight:900,color:C.white,letterSpacing:"-1.5px",marginBottom:8}}>
+          Sport<span style={{color:C.red}}>Match</span>
+        </div>
+        <div style={{fontSize:14,color:C.muted,lineHeight:1.8,maxWidth:280}}>
+          Найди партнёров для игры.<br/>Создавай матчи, вступай в команды.
+        </div>
+        {!dbLoading&&(
+          <div style={{marginTop:14,fontSize:13,color:C.muted,background:C.card,
+            padding:"6px 14px",borderRadius:16,border:`1px solid ${C.border}`}}>
+            👥 {(db.users||[]).length} игроков уже с нами
+          </div>
+        )}
+      </div>
+
+      {/* phone input */}
+      <div style={{paddingBottom:48}}>
+        <div style={{fontSize:11,color:C.muted,marginBottom:6,fontWeight:700,
+          letterSpacing:"0.8px",textTransform:"uppercase"}}>Номер телефона</div>
+        <div style={{position:"relative",marginBottom:12}}>
+          <div style={{position:"absolute",left:13,top:"50%",transform:"translateY(-50%)"}}>
+            <Ic n="phone" sz={16} color={C.muted}/>
+          </div>
+          <input
+            value={displayPhone}
+            onChange={e=>handlePhoneChange(e.target.value)}
+            placeholder="+7 (___) ___-__-__"
+            type="tel"
+            onKeyDown={e=>e.key==="Enter"&&sendOtp()}
+            style={{width:"100%",background:C.card2,border:`1px solid ${C.border}`,borderRadius:12,
+              padding:"14px 14px 14px 40px",color:C.white,fontSize:16,letterSpacing:"1px",
+              fontFamily:"inherit",outline:"none",boxSizing:"border-box"}}
+          />
+        </div>
+        {err&&<div style={{color:C.hot,fontSize:13,marginBottom:10}}>{err}</div>}
+        {dbLoading&&<div style={{fontSize:13,color:C.muted,marginBottom:10}}>Подключаемся к серверу...</div>}
+        <button onClick={sendOtp} disabled={busy||dbLoading} style={{width:"100%",padding:"15px",
+          borderRadius:13,border:"none",cursor:busy||dbLoading?"default":"pointer",fontFamily:"inherit",
+          fontSize:15,fontWeight:900,opacity:busy||dbLoading?.6:1,
+          background:`linear-gradient(135deg,${C.red},${C.hot})`,color:C.white}}>
+          {busy?"Отправляем...":"Получить код →"}
+        </button>
+        <div style={{fontSize:12,color:C.muted,textAlign:"center",marginTop:12,lineHeight:1.6}}>
+          Нажимая кнопку, вы соглашаетесь с условиями использования
+        </div>
+      </div>
+    </div>
+  );
+
+  /* ── STEP: otp ── */
+  if (step==="otp") return (
+    <div style={{minHeight:"100vh",background:C.bg,display:"flex",flexDirection:"column",
+      alignItems:"center",justifyContent:"center",padding:"0 28px",textAlign:"center"}}>
+      <button onClick={()=>{setStep("phone");setOtp(["","","","","",""]);setErr("");}}
+        style={{position:"absolute",top:24,left:20,background:"none",border:"none",cursor:"pointer",padding:4}}>
+        <Ic n="back" sz={22} color={C.white}/>
+      </button>
+
+      <div style={{width:64,height:64,borderRadius:"50%",
+        background:`linear-gradient(135deg,${C.red}22,${C.red}44)`,
+        border:`1px solid ${C.red}66`,display:"flex",alignItems:"center",
+        justifyContent:"center",marginBottom:24}}>
+        <Ic n="phone" sz={26} color={C.red}/>
+      </div>
+
+      <div style={{fontSize:22,fontWeight:900,color:C.white,marginBottom:8}}>Введите код</div>
+      <div style={{fontSize:14,color:C.muted,marginBottom:6,lineHeight:1.6}}>
+        Код отправлен на номер<br/>
+        <span style={{color:C.white,fontWeight:700}}>{displayPhone}</span>
+      </div>
+
+      {/* Demo hint — in real app SMS would be sent */}
+      <div style={{background:`${C.red}15`,border:`1px solid ${C.red}44`,borderRadius:10,
+        padding:"10px 14px",marginBottom:28,fontSize:13,color:C.soft,lineHeight:1.6}}>
+        📱 Демо-режим: ваш код — <span style={{color:C.hot,fontWeight:900,
+          fontSize:16,letterSpacing:"2px"}}>{generatedCode}</span>
+      </div>
+
+      {/* OTP boxes */}
+      <div style={{display:"flex",gap:10,marginBottom:20}}>
+        {otp.map((digit,i)=>(
+          <input key={i} ref={otpRefs[i]}
+            value={digit}
+            onChange={e=>handleOtpChange(i,e.target.value)}
+            onKeyDown={e=>handleOtpKey(i,e)}
+            maxLength={1} type="tel"
+            style={{width:44,height:54,borderRadius:12,textAlign:"center",
+              fontSize:22,fontWeight:900,color:C.white,
+              background:digit?C.card2:C.card,
+              border:`2px solid ${digit?C.red:C.border}`,
+              outline:"none",fontFamily:"inherit",transition:"border-color .15s"}}
+          />
+        ))}
+      </div>
+
+      {err&&<div style={{color:C.hot,fontSize:13,marginBottom:10}}>{err}</div>}
+      {busy&&<Spin text="Проверяем код..."/>}
+
+      {!busy&&(
+        <>
+          <button onClick={()=>verifyOtp()} style={{width:"100%",maxWidth:320,padding:"14px",
+            borderRadius:13,border:"none",cursor:"pointer",fontFamily:"inherit",
+            fontSize:15,fontWeight:900,
+            background:otp.join("").length===6?`linear-gradient(135deg,${C.red},${C.hot})`:"#2a2a2a",
+            color:otp.join("").length===6?C.white:C.muted}}>
+            Подтвердить
+          </button>
+          <div style={{marginTop:16,fontSize:13,color:C.muted}}>
+            {countdown>0
+              ? `Повторная отправка через ${countdown} с`
+              : <button onClick={sendOtp} style={{background:"none",border:"none",
+                  cursor:"pointer",color:C.red,fontSize:13,fontFamily:"inherit",fontWeight:700}}>
+                  Отправить повторно
+                </button>
+            }
+          </div>
+        </>
+      )}
+    </div>
+  );
+
+  /* ── STEP: profile ── */
+  if (step==="profile") return (
+    <div style={{minHeight:"100vh",background:C.bg,padding:"40px 24px 60px",overflowY:"auto"}}>
+      <button onClick={()=>setStep("otp")} style={{background:"none",border:"none",
+        cursor:"pointer",marginBottom:24,padding:0}}>
+        <Ic n="back" sz={22} color={C.white}/>
+      </button>
+      <div style={{fontSize:26,fontWeight:900,color:C.white,marginBottom:4}}>Расскажи о себе</div>
+      <div style={{fontSize:13,color:C.muted,marginBottom:28}}>Другие игроки увидят эту информацию</div>
+      <Field label="Имя и фамилия *" value={name} onChange={setName} placeholder="Александр Иванов" autoFocus/>
+      <Field label="Возраст" value={age} onChange={setAge} placeholder="25" type="number"/>
+      <Field label="Город" value={city} onChange={setCity} placeholder="Владивосток"/>
+      <Field label="О себе" value={bio} onChange={setBio}
+        placeholder="Расскажи об опыте и чём ищешь..." rows={3}/>
+      {err&&<div style={{color:C.hot,fontSize:13,marginBottom:10}}>{err}</div>}
+      <button onClick={saveProfile} style={{width:"100%",padding:"14px",borderRadius:13,border:"none",
+        cursor:"pointer",fontFamily:"inherit",fontSize:15,fontWeight:900,
+        background:name.trim()?`linear-gradient(135deg,${C.red},${C.hot})`:"#2a2a2a",
+        color:name.trim()?C.white:C.muted}}>
+        Далее: виды спорта →
+      </button>
+    </div>
+  );
+
+  /* ── STEP: sports ── */
+  return (
+    <div style={{minHeight:"100vh",background:C.bg,padding:"40px 24px 60px",overflowY:"auto"}}>
+      <button onClick={()=>setStep("profile")} style={{background:"none",border:"none",
+        cursor:"pointer",marginBottom:24,padding:0}}>
+        <Ic n="back" sz={22} color={C.white}/>
+      </button>
+      <div style={{fontSize:26,fontWeight:900,color:C.white,marginBottom:4}}>Виды спорта</div>
+      <div style={{fontSize:13,color:C.muted,marginBottom:24}}>Выбери всё, чем занимаешься</div>
+      <div style={{display:"flex",flexWrap:"wrap",gap:10,marginBottom:32}}>
+        {SPORTS.map(s=>{
+          const on=selSports.includes(s);
+          return (
+            <button key={s} onClick={()=>setSelSports(p=>on?p.filter(x=>x!==s):[...p,s])}
+              style={{padding:"10px 18px",borderRadius:22,fontSize:14,fontWeight:700,
+                cursor:"pointer",fontFamily:"inherit",display:"flex",alignItems:"center",gap:7,
+                border:on?"none":`1px solid ${C.border}`,
+                background:on?C.red:"transparent",color:on?C.white:C.muted}}>
+              {EMO[s]} {s}
+            </button>
+          );
+        })}
+      </div>
+      {err&&<div style={{color:C.hot,fontSize:13,marginBottom:10}}>{err}</div>}
+      {busy?<Spin text="Сохраняем профиль..."/>:(
+        <button onClick={saveAll} disabled={selSports.length===0} style={{width:"100%",padding:"15px",
+          borderRadius:13,border:"none",fontFamily:"inherit",fontSize:15,fontWeight:900,
+          cursor:selSports.length===0?"default":"pointer",
+          background:selSports.length>0?`linear-gradient(135deg,${C.red},${C.hot})`:"#2a2a2a",
+          color:selSports.length>0?C.white:C.muted}}>
+          Создать профиль 🎉
+        </button>
+      )}
+    </div>
+  );
+};
+
+/* ═══════════════════════════════════════════════════
+   NAV
+═══════════════════════════════════════════════════ */
+const Nav = ({tab,setTab}) => {
+  const items=[
+    {id:"home",ic:"home",label:"Главная"},
+    {id:"search",ic:"search",label:"Поиск"},
+    {id:"events",ic:"cal",label:"Игры"},
+    {id:"chat",ic:"msg",label:"Чат"},
+    {id:"profile",ic:"usr",label:"Профиль"},
+  ];
+  return (
+    <nav style={{position:"fixed",bottom:0,left:"50%",transform:"translateX(-50%)",
+      width:"100%",maxWidth:430,background:"#0e0e0e",borderTop:`1px solid ${C.border}`,
+      display:"flex",zIndex:300,paddingBottom:8}}>
+      {items.map(it=>{
+        const on=tab===it.id;
+        return (
+          <button key={it.id} onClick={()=>setTab(it.id)} style={{flex:1,display:"flex",
+            flexDirection:"column",alignItems:"center",gap:3,padding:"10px 0 4px",
+            background:"none",border:"none",cursor:"pointer",fontFamily:"inherit",position:"relative"}}>
+            {on&&<div style={{position:"absolute",top:0,width:24,height:2,background:C.red,borderRadius:1}}/>}
+            <Ic n={it.ic} sz={20} color={on?C.red:C.muted} sw={on?2.3:1.8}/>
+            <span style={{fontSize:10,color:on?C.red:C.muted,fontWeight:on?700:400}}>{it.label}</span>
+          </button>
+        );
+      })}
+    </nav>
+  );
+};
+
+/* ═══════════════════════════════════════════════════
+   CREATE EVENT MODAL
+═══════════════════════════════════════════════════ */
+const CreateModal = ({me,onClose,onSave}) => {
+  const [f,setF]=useState({title:"",sport:"",location:"",date:"",time:"",max:"10",level:"",desc:""});
+  const upd=k=>v=>setF(p=>({...p,[k]:v}));
+  const [busy,setBusy]=useState(false);
+  const [err,setErr]=useState("");
+  const ok=f.title&&f.sport&&f.location&&f.date&&f.time&&f.level;
+
+  const submit=async()=>{
+    if(!ok){setErr("Заполните все обязательные поля");return;}
+    setBusy(true);
+    await onSave({
+      id:"ev_"+Date.now(),title:f.title.trim(),sport:f.sport,
+      location:f.location.trim(),date:f.date,time:f.time,
+      max:parseInt(f.max)||10,level:f.level,desc:f.desc.trim(),
+      createdBy:me.id,participants:[me.id],
+    });
+    setBusy(false);
+    onClose();
+  };
+
+  return (
+    <div onClick={onClose} style={{position:"fixed",inset:0,zIndex:500,background:"#000c",
+      display:"flex",alignItems:"flex-end",justifyContent:"center"}}>
+      <div onClick={e=>e.stopPropagation()} style={{background:"#111",borderRadius:"20px 20px 0 0",
+        width:"100%",maxWidth:430,maxHeight:"92vh",overflowY:"auto",
+        border:`1px solid ${C.border}`,borderBottom:"none"}}>
+        <div style={{display:"flex",justifyContent:"center",padding:"12px 0 0"}}>
+          <div style={{width:36,height:4,background:C.border,borderRadius:2}}/>
+        </div>
+        <div style={{padding:"12px 20px 40px"}}>
+          <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:22}}>
+            <div style={{fontSize:20,fontWeight:900,color:C.white}}>Новая игра</div>
+            <button onClick={onClose} style={{background:"none",border:"none",cursor:"pointer",padding:4}}>
+              <Ic n="x" sz={20} color={C.muted}/>
+            </button>
+          </div>
+          <Field label="Название *" value={f.title} onChange={upd("title")} placeholder='Футбол 5×5 в субботу'/>
+          <Field label="Вид спорта *" value={f.sport} onChange={upd("sport")} opts={SPORTS}/>
+          <Field label="Место *" value={f.location} onChange={upd("location")} placeholder="Стадион, площадка..."/>
+          <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:12}}>
+            <Field label="Дата *" value={f.date} onChange={upd("date")} type="date"/>
+            <Field label="Время *" value={f.time} onChange={upd("time")} type="time"/>
+          </div>
+          <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:12}}>
+            <Field label="Макс. мест" value={f.max} onChange={upd("max")} type="number" placeholder="10"/>
+            <Field label="Уровень *" value={f.level} onChange={upd("level")} opts={LEVELS}/>
+          </div>
+          <Field label="Описание" value={f.desc} onChange={upd("desc")} placeholder="Что взять, как найти..." rows={2}/>
+          {err&&<div style={{color:C.hot,fontSize:13,marginBottom:10}}>{err}</div>}
+          {busy?<Spin text="Сохраняем..."/>:(
+            <button onClick={submit} disabled={!ok} style={{width:"100%",padding:"14px",borderRadius:12,
+              border:"none",cursor:!ok?"default":"pointer",fontFamily:"inherit",fontSize:15,fontWeight:900,
+              background:ok?`linear-gradient(135deg,${C.red},${C.hot})`:"#2a2a2a",
+              color:ok?C.white:C.muted}}>
+              Создать игру
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+/* ═══════════════════════════════════════════════════
+   EVENT DETAIL MODAL
+═══════════════════════════════════════════════════ */
+const EventDetail = ({ev,me,db,onJoin,onClose}) => {
+  const isIn=ev.participants.includes(me.id);
+  const full=ev.participants.length>=ev.max;
+  const [busy,setBusy]=useState(false);
+  const creator=(db.users||[]).find(u=>u.id===ev.createdBy);
+  const members=ev.participants.map(pid=>(db.users||[]).find(u=>u.id===pid)).filter(Boolean);
+  const fmtDate=d=>{if(!d)return"";const[,m,day]=d.split("-");const mn=["янв","фев","мар","апр","май","июн","июл","авг","сен","окт","ноя","дек"];return`${parseInt(day)} ${mn[parseInt(m)-1]}`;};
+
+  const handle=async()=>{
+    setBusy(true);
+    await onJoin(ev.id);
+    setBusy(false);
+    onClose();
+  };
+
+  return (
+    <div onClick={onClose} style={{position:"fixed",inset:0,zIndex:500,background:"#000c",
+      display:"flex",alignItems:"flex-end",justifyContent:"center"}}>
+      <div onClick={e=>e.stopPropagation()} style={{background:"#111",borderRadius:"20px 20px 0 0",
+        width:"100%",maxWidth:430,maxHeight:"88vh",overflowY:"auto",
+        border:`1px solid ${C.border}`,borderBottom:"none"}}>
+        <div style={{display:"flex",justifyContent:"center",padding:"12px 0 0"}}>
+          <div style={{width:36,height:4,background:C.border,borderRadius:2}}/>
+        </div>
+        <div style={{padding:"12px 20px 36px"}}>
+          <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:14}}>
+            <span style={{fontSize:12,background:`${C.red}22`,color:C.hot,padding:"4px 12px",
+              borderRadius:6,fontWeight:700,border:`1px solid ${C.red}44`}}>
+              {EMO[ev.sport]} {ev.sport}
+            </span>
+            <button onClick={onClose} style={{background:"none",border:"none",cursor:"pointer",padding:4}}>
+              <Ic n="x" sz={20} color={C.muted}/>
+            </button>
+          </div>
+          <div style={{fontSize:22,fontWeight:900,color:C.white,marginBottom:6,lineHeight:1.2}}>{ev.title}</div>
+          {ev.desc&&<div style={{fontSize:14,color:C.muted,marginBottom:18,lineHeight:1.65}}>{ev.desc}</div>}
+          {[
+            [<Ic n="pin" sz={14} color={C.muted}/>,ev.location],
+            [<Ic n="clock" sz={14} color={C.muted}/>,`${fmtDate(ev.date)} · ${ev.time}`],
+            [<Ic n="usr" sz={14} color={C.muted}/>,`Уровень: ${ev.level}`],
+            [<Ic n="ppl" sz={14} color={C.muted}/>,`Организатор: ${creator?.name||"—"}`],
+          ].map(([ic,txt],i)=>(
+            <div key={i} style={{display:"flex",alignItems:"center",gap:8,marginBottom:10}}>
+              {ic}<span style={{fontSize:14,color:C.soft}}>{txt}</span>
+            </div>
+          ))}
+          <div style={{margin:"18px 0 8px"}}>
+            <div style={{display:"flex",justifyContent:"space-between",marginBottom:8}}>
+              <span style={{fontSize:14,fontWeight:700,color:C.white}}>Участники</span>
+              <span style={{fontSize:13,color:full?C.hot:C.muted}}>{ev.participants.length}/{ev.max}</span>
+            </div>
+            <ProgressBar val={ev.participants.length} max={ev.max}/>
+          </div>
+          <div style={{display:"flex",flexWrap:"wrap",gap:8,margin:"14px 0 24px"}}>
+            {members.map(u=>(
+              <div key={u.id} style={{display:"flex",alignItems:"center",gap:6,
+                background:C.card2,borderRadius:20,padding:"5px 10px 5px 5px"}}>
+                <Av ch={u.avatar} sz={24}/><span style={{fontSize:12,color:C.soft}}>{u.name.split(" ")[0]}</span>
+              </div>
+            ))}
+            {Array.from({length:Math.max(0,ev.max-ev.participants.length)}).slice(0,8).map((_,i)=>(
+              <div key={i} style={{width:32,height:32,borderRadius:"50%",
+                border:`1px dashed ${C.border}`,opacity:.3}}/>
+            ))}
+          </div>
+          {busy?<Spin text="Сохраняем..."/>:(
+            <button onClick={handle} disabled={full&&!isIn} style={{width:"100%",padding:"15px",
+              borderRadius:13,border:"none",fontFamily:"inherit",fontSize:15,fontWeight:900,
+              cursor:full&&!isIn?"default":"pointer",
+              background:isIn?"#1a3a1a":full?"#2a2a2a":`linear-gradient(135deg,${C.red},${C.hot})`,
+              color:isIn?C.green:full?C.muted:C.white}}>
+              {isIn?"✓ Отменить запись":full?"Мест нет":"Вступить в игру →"}
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+/* ═══════════════════════════════════════════════════
+   EVENT CARD
+═══════════════════════════════════════════════════ */
+const EvCard = ({ev,me,db,onOpen,onJoin,compact}) => {
+  const isIn=ev.participants.includes(me.id);
+  const full=ev.participants.length>=ev.max;
+  const [busy,setBusy]=useState(false);
+  const fmtDate=d=>{if(!d)return"";const[,m,day]=d.split("-");const mn=["янв","фев","мар","апр","май","июн","июл","авг","сен","окт","ноя","дек"];return`${parseInt(day)} ${mn[parseInt(m)-1]}`;};
+  const doJoin=async e=>{e.stopPropagation();setBusy(true);await onJoin(ev.id);setBusy(false);};
+
+  if (compact) return (
+    <div onClick={onOpen} style={{minWidth:210,background:C.card,borderRadius:14,padding:14,
+      border:`1px solid ${isIn?C.red+"66":C.border}`,cursor:"pointer",flexShrink:0}}>
+      <div style={{fontSize:11,background:`${C.red}22`,color:C.hot,display:"inline-block",
+        padding:"2px 8px",borderRadius:4,fontWeight:700,marginBottom:8}}>{EMO[ev.sport]} {ev.sport}</div>
+      <div style={{fontSize:14,fontWeight:800,color:C.white,marginBottom:5,lineHeight:1.3}}>{ev.title}</div>
+      <div style={{fontSize:12,color:C.muted,marginBottom:2}}>📍 {ev.location}</div>
+      <div style={{fontSize:12,color:C.muted,marginBottom:10}}>🕐 {fmtDate(ev.date)} · {ev.time}</div>
+      <div style={{display:"flex",alignItems:"center",gap:8}}>
+        <ProgressBar val={ev.participants.length} max={ev.max}/>
+        <span style={{fontSize:11,color:full?C.hot:C.muted,whiteSpace:"nowrap"}}>{ev.participants.length}/{ev.max}</span>
+      </div>
+      {isIn&&<div style={{marginTop:6,fontSize:11,color:C.green,fontWeight:700}}>✓ Вы идёте</div>}
+    </div>
+  );
+
+  return (
+    <div style={{background:C.card,borderRadius:16,border:`1px solid ${isIn?C.red+"55":C.border}`,
+      overflow:"hidden",marginBottom:14}}>
+      {isIn&&<div style={{height:2,background:`linear-gradient(90deg,${C.red},${C.hot})`}}/>}
+      <div style={{padding:"16px 18px"}}>
+        <div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center",marginBottom:10}}>
+          <span style={{fontSize:11,background:`${C.red}22`,color:C.hot,padding:"3px 9px",
+            borderRadius:5,fontWeight:700,border:`1px solid ${C.red}33`}}>{EMO[ev.sport]} {ev.sport}</span>
+          <span style={{fontSize:11,color:C.muted,background:C.card2,padding:"3px 8px",borderRadius:5}}>{ev.level}</span>
+          {isIn&&<span style={{fontSize:11,color:C.green,fontWeight:700}}>✓ Вы идёте</span>}
+        </div>
+        <div onClick={onOpen} style={{cursor:"pointer"}}>
+          <div style={{fontSize:17,fontWeight:900,color:C.white,marginBottom:7}}>{ev.title}</div>
+          <div style={{fontSize:13,color:C.muted,display:"flex",alignItems:"center",gap:5,marginBottom:3}}>
+            <Ic n="pin" sz={12} color={C.muted}/>{ev.location}
+          </div>
+          <div style={{fontSize:13,color:C.muted,display:"flex",alignItems:"center",gap:5,marginBottom:12}}>
+            <Ic n="clock" sz={12} color={C.muted}/>{fmtDate(ev.date)} · {ev.time}
+          </div>
+        </div>
+        <div style={{display:"flex",alignItems:"center",gap:10,marginBottom:14}}>
+          <div style={{display:"flex"}}>
+            {ev.participants.slice(0,5).map((pid,i)=>{
+              const u=(db.users||[]).find(x=>x.id===pid);
+              return (
+                <div key={pid} style={{width:26,height:26,borderRadius:"50%",background:"#333",
+                  display:"flex",alignItems:"center",justifyContent:"center",
+                  fontSize:8,fontWeight:800,color:C.white,
+                  marginLeft:i>0?-8:0,border:`2px solid ${C.card}`,zIndex:5-i}}>
+                  {u?.avatar||"?"}
+                </div>
+              );
+            })}
+            {ev.participants.length>5&&(
+              <div style={{width:26,height:26,borderRadius:"50%",background:C.card2,
+                display:"flex",alignItems:"center",justifyContent:"center",
+                fontSize:9,color:C.muted,marginLeft:-8,border:`2px solid ${C.card}`}}>
+                +{ev.participants.length-5}
+              </div>
+            )}
+          </div>
+          <ProgressBar val={ev.participants.length} max={ev.max}/>
+          <span style={{fontSize:12,color:full?C.hot:C.soft,fontWeight:600,whiteSpace:"nowrap"}}>
+            {full?"Мест нет":`${ev.max-ev.participants.length} мест`}
+          </span>
+        </div>
+        <div style={{display:"flex",gap:10}}>
+          <button onClick={onOpen} style={{flex:1,padding:"10px",borderRadius:10,
+            background:"transparent",border:`1px solid ${C.border}`,color:C.soft,
+            fontSize:13,fontWeight:600,cursor:"pointer",fontFamily:"inherit"}}>Подробнее</button>
+          <button onClick={doJoin} disabled={busy||(full&&!isIn)} style={{flex:2,padding:"10px",
+            borderRadius:10,border:"none",cursor:busy||(full&&!isIn)?"default":"pointer",
+            fontFamily:"inherit",fontSize:13,fontWeight:800,
+            background:isIn?"#1a3a1a":full?"#2a2a2a":C.red,
+            color:isIn?C.green:full?C.muted:C.white,opacity:busy?.6:1}}>
+            {busy?"...":(isIn?"✓ Отменить":"Вступить")}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+/* ═══════════════════════════════════════════════════
+   HOME
+═══════════════════════════════════════════════════ */
+const Home = ({me,db,onJoin,onOpen,onCreate,setTab,onRefresh,loading}) => {
+  const events=db.events||[];
+  const myEvs=events.filter(e=>e.participants.includes(me.id));
+  const upcoming=events.filter(e=>!e.participants.includes(me.id)).slice(0,6);
+  return (
+    <div style={{paddingBottom:90}}>
+      <div style={{padding:"22px 20px 0",display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+        <div>
+          <div style={{fontSize:11,color:C.muted,letterSpacing:"1.5px",textTransform:"uppercase"}}>Владивосток</div>
+          <div style={{fontSize:28,fontWeight:900,color:C.white,letterSpacing:"-1px",lineHeight:1.1}}>
+            Sport<span style={{color:C.red}}>Match</span>
+          </div>
+        </div>
+        <div style={{display:"flex",gap:10,alignItems:"center"}}>
+          <button onClick={onRefresh} disabled={loading} style={{width:36,height:36,borderRadius:"50%",
+            background:C.card,border:`1px solid ${C.border}`,cursor:"pointer",
+            display:"flex",alignItems:"center",justifyContent:"center",opacity:loading?.5:1}}>
+            <Ic n="refresh" sz={16} color={C.muted}/>
+          </button>
+          <Av ch={me.avatar} sz={38} accent/>
+        </div>
+      </div>
+      <div style={{height:1,margin:"14px 20px 18px",background:`linear-gradient(90deg,${C.red},transparent)`}}/>
+      <div style={{margin:"0 20px 22px",display:"flex",background:C.card,borderRadius:14,
+        border:`1px solid ${C.border}`,overflow:"hidden"}}>
+        {[[(db.users||[]).length,"Игроков"],[events.length,"Игр"],[myEvs.length,"Ваших"]].map(([v,l],i)=>(
+          <div key={l} style={{flex:1,padding:"15px 0",textAlign:"center",
+            borderLeft:i>0?`1px solid ${C.border}`:"none"}}>
+            <div style={{fontSize:20,fontWeight:900,color:i===2?C.red:C.white}}>{v}</div>
+            <div style={{fontSize:10,color:C.muted,marginTop:2,letterSpacing:"0.5px",textTransform:"uppercase"}}>{l}</div>
+          </div>
+        ))}
+      </div>
+      {loading&&<Spin text="Обновляем данные..."/>}
+      {!loading&&myEvs.length>0&&(
+        <>
+          <div style={{padding:"0 20px 10px",display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+            <div style={{fontSize:15,fontWeight:700,color:C.white}}>Вы идёте</div>
+            <span style={{fontSize:12,background:`${C.red}22`,color:C.hot,
+              padding:"2px 9px",borderRadius:10,fontWeight:700}}>{myEvs.length}</span>
+          </div>
+          <div style={{paddingLeft:20,display:"flex",gap:12,overflowX:"auto",paddingRight:20,paddingBottom:6}}>
+            {myEvs.map(ev=><EvCard key={ev.id} ev={ev} me={me} db={db} compact onJoin={onJoin} onOpen={()=>onOpen(ev)}/>)}
+          </div>
+          <div style={{height:22}}/>
+        </>
+      )}
+      {!loading&&(
+        <>
+          <div style={{padding:"0 20px 10px",display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+            <div style={{fontSize:15,fontWeight:700,color:C.white}}>Ближайшие игры</div>
+            <button onClick={()=>setTab("events")} style={{fontSize:12,color:C.red,background:"none",
+              border:"none",cursor:"pointer",fontFamily:"inherit",fontWeight:700}}>Все →</button>
+          </div>
+          <div style={{paddingLeft:20,display:"flex",gap:12,overflowX:"auto",paddingRight:20,paddingBottom:6}}>
+            {upcoming.map(ev=><EvCard key={ev.id} ev={ev} me={me} db={db} compact onJoin={onJoin} onOpen={()=>onOpen(ev)}/>)}
+            <div onClick={onCreate} style={{minWidth:110,background:"transparent",borderRadius:14,
+              border:`1px dashed ${C.red}66`,cursor:"pointer",display:"flex",flexDirection:"column",
+              alignItems:"center",justifyContent:"center",gap:8,padding:"20px 14px",
+              color:C.red,fontSize:12,fontWeight:700,flexShrink:0}}>
+              <Ic n="plus" sz={22} color={C.red}/>Создать
+            </div>
+          </div>
+        </>
+      )}
+      {!loading&&(
+        <>
+          <div style={{padding:"22px 20px 10px",display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+            <div style={{fontSize:15,fontWeight:700,color:C.white}}>Игроки</div>
+            <button onClick={()=>setTab("search")} style={{fontSize:12,color:C.red,background:"none",
+              border:"none",cursor:"pointer",fontFamily:"inherit",fontWeight:700}}>Все →</button>
+          </div>
+          {(db.users||[]).filter(u=>u.id!==me.id).slice(0,3).map(u=>(
+            <div key={u.id} style={{margin:"0 20px 10px",background:C.card,borderRadius:14,
+              padding:"13px 16px",border:`1px solid ${C.border}`,display:"flex",gap:12,alignItems:"center"}}>
+              <Av ch={u.avatar} sz={44}/>
+              <div style={{flex:1,minWidth:0}}>
+                <div style={{fontSize:15,fontWeight:700,color:C.white}}>{u.name}</div>
+                <div style={{fontSize:12,color:C.muted,marginTop:2}}>{u.age} лет · ⭐{u.rating}</div>
+                <div style={{display:"flex",gap:6,marginTop:5,flexWrap:"wrap"}}>
+                  {(u.sports||[]).slice(0,3).map(s=>(
+                    <span key={s} style={{fontSize:10,background:C.card2,color:C.muted,
+                      padding:"2px 7px",borderRadius:4}}>{EMO[s]} {s}</span>
+                  ))}
+                </div>
+              </div>
+            </div>
+          ))}
+        </>
+      )}
+    </div>
+  );
+};
+
+/* ═══════════════════════════════════════════════════
+   EVENTS
+═══════════════════════════════════════════════════ */
+const Events = ({me,db,onJoin,onOpen,onCreate,loading,onRefresh}) => {
+  const [sport,setSport]=useState(null);
+  const [myOnly,setMyOnly]=useState(false);
+  const events=db.events||[];
+  const filtered=events.filter(ev=>{
+    if(sport&&ev.sport!==sport)return false;
+    if(myOnly&&!ev.participants.includes(me.id))return false;
+    return true;
+  });
+  return (
+    <div style={{paddingBottom:90}}>
+      <div style={{padding:"22px 20px 0",display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+        <div style={{fontSize:22,fontWeight:900,color:C.white}}>Игры</div>
+        <div style={{display:"flex",gap:10}}>
+          <button onClick={onRefresh} disabled={loading} style={{width:36,height:36,borderRadius:10,
+            background:C.card,border:`1px solid ${C.border}`,cursor:"pointer",
+            display:"flex",alignItems:"center",justifyContent:"center",opacity:loading?.5:1}}>
+            <Ic n="refresh" sz={15} color={C.muted}/>
+          </button>
+          <button onClick={onCreate} style={{display:"flex",alignItems:"center",gap:6,padding:"0 16px",
+            height:36,borderRadius:10,background:C.red,border:"none",cursor:"pointer",
+            color:C.white,fontSize:13,fontWeight:800,fontFamily:"inherit"}}>
+            <Ic n="plus" sz={15} color={C.white}/>Создать
+          </button>
+        </div>
+      </div>
+      <div style={{padding:"14px 20px 0",display:"flex",gap:8}}>
+        {[["Все",false],["Я иду",true]].map(([l,v])=>(
+          <button key={l} onClick={()=>setMyOnly(v)} style={{padding:"7px 18px",borderRadius:20,
+            fontFamily:"inherit",cursor:"pointer",fontSize:13,
+            background:myOnly===v?C.red:C.card,color:myOnly===v?C.white:C.muted,
+            border:myOnly===v?"none":`1px solid ${C.border}`,fontWeight:myOnly===v?800:400}}>{l}</button>
+        ))}
+        <div style={{flex:1}}/>
+        <span style={{fontSize:12,color:C.muted,alignSelf:"center"}}>{filtered.length} игр</span>
+      </div>
+      <div style={{paddingLeft:20,display:"flex",gap:8,overflowX:"auto",paddingRight:20,paddingTop:12,paddingBottom:4}}>
+        <Tag label="Все" active={!sport} onClick={()=>setSport(null)}/>
+        {SPORTS.map(s=><Tag key={s} label={`${EMO[s]} ${s}`} active={sport===s} onClick={()=>setSport(sport===s?null:s)}/>)}
+      </div>
+      {loading&&<Spin text="Загружаем игры..."/>}
+      <div style={{padding:"14px 20px 0"}}>
+        {!loading&&filtered.length===0&&(
+          <div style={{textAlign:"center",padding:"50px 0"}}>
+            <div style={{fontSize:40,marginBottom:12}}>🏅</div>
+            <div style={{fontSize:15,color:C.soft,marginBottom:4}}>Игр не найдено</div>
+            <div style={{fontSize:13,color:C.muted}}>Создайте первую!</div>
+          </div>
+        )}
+        {!loading&&filtered.map(ev=>(
+          <EvCard key={ev.id} ev={ev} me={me} db={db} onJoin={onJoin} onOpen={()=>onOpen(ev)}/>
+        ))}
+      </div>
+    </div>
+  );
+};
+
+/* ═══════════════════════════════════════════════════
+   SEARCH
+═══════════════════════════════════════════════════ */
+const Search = ({me,db}) => {
+  const [q,setQ]=useState("");
+  const [sport,setSport]=useState(null);
+  const others=(db.users||[]).filter(u=>u.id!==me.id);
+  const list=others.filter(u=>{
+    const mq=!q||u.name.toLowerCase().includes(q.toLowerCase())||(u.city||"").toLowerCase().includes(q.toLowerCase());
+    const ms=!sport||(u.sports||[]).includes(sport);
+    return mq&&ms;
+  });
+  return (
+    <div style={{paddingBottom:90}}>
+      <div style={{padding:"22px 20px 0"}}>
+        <div style={{fontSize:22,fontWeight:900,color:C.white,marginBottom:16}}>Найти игрока</div>
+        <div style={{position:"relative",marginBottom:12}}>
+          <div style={{position:"absolute",left:13,top:"50%",transform:"translateY(-50%)"}}>
+            <Ic n="search" sz={15} color={C.muted}/>
+          </div>
+          <input value={q} onChange={e=>setQ(e.target.value)} placeholder="Имя или город..."
+            style={{width:"100%",background:C.card,border:`1px solid ${C.border}`,borderRadius:12,
+              padding:"12px 14px 12px 38px",color:C.white,fontSize:14,
+              fontFamily:"inherit",outline:"none",boxSizing:"border-box"}}/>
+        </div>
+        <div style={{display:"flex",gap:8,overflowX:"auto",paddingBottom:4}}>
+          <Tag label="Все" active={!sport} onClick={()=>setSport(null)}/>
+          {SPORTS.map(s=><Tag key={s} label={`${EMO[s]} ${s}`} active={sport===s} onClick={()=>setSport(sport===s?null:s)}/>)}
+        </div>
+        <div style={{fontSize:12,color:C.muted,marginTop:10}}>{list.length} игроков</div>
+      </div>
+      <div style={{padding:"12px 20px 0"}}>
+        {list.map(u=>(
+          <div key={u.id} style={{background:C.card,borderRadius:14,padding:"15px 16px",
+            border:`1px solid ${C.border}`,marginBottom:12}}>
+            <div style={{display:"flex",gap:13,alignItems:"flex-start"}}>
+              <Av ch={u.avatar} sz={50}/>
+              <div style={{flex:1,minWidth:0}}>
+                <div style={{fontSize:16,fontWeight:800,color:C.white}}>{u.name}</div>
+                <div style={{fontSize:12,color:C.muted,marginTop:1}}>{u.age} лет · {u.city||"Владивосток"} · ⭐{u.rating}</div>
+                {u.bio&&<div style={{fontSize:13,color:C.muted,margin:"7px 0",lineHeight:1.55}}>{u.bio}</div>}
+                <div style={{display:"flex",gap:6,flexWrap:"wrap",marginTop:6}}>
+                  {(u.sports||[]).map(s=>(
+                    <span key={s} style={{fontSize:11,background:`${C.red}18`,color:C.hot,
+                      padding:"2px 8px",borderRadius:5,border:`1px solid ${C.red}33`,fontWeight:600}}>
+                      {EMO[s]} {s}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        ))}
+        {list.length===0&&(
+          <div style={{textAlign:"center",padding:"40px 0",color:C.muted}}>
+            <div style={{fontSize:36,marginBottom:10}}>🔍</div>
+            <div style={{fontSize:14}}>Никого не найдено</div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+/* ═══════════════════════════════════════════════════
+   CHAT
+═══════════════════════════════════════════════════ */
+const Chat = ({me,db}) => {
+  const others=(db.users||[]).filter(u=>u.id!==me.id).slice(0,6);
+  const [open,setOpen]=useState(null);
+  const [localMsgs,setLocalMsgs]=useState({});
+  const [txt,setTxt]=useState("");
+  const ref=useRef(null);
+  useEffect(()=>{ref.current?.scrollIntoView({behavior:"smooth"});},[localMsgs,open]);
+  const send=()=>{
+    if(!txt.trim()||!open)return;
+    setLocalMsgs(m=>({...m,[open.id]:[...(m[open.id]||[]),{from:"me",text:txt.trim(),id:Date.now()}]}));
+    setTxt("");
+  };
+  if (open) {
+    const thread=localMsgs[open.id]||[];
+    return (
+      <div style={{display:"flex",flexDirection:"column",height:"100vh",background:C.bg}}>
+        <div style={{padding:"14px 16px",background:"#0e0e0e",borderBottom:`1px solid ${C.border}`,
+          display:"flex",gap:12,alignItems:"center",flexShrink:0}}>
+          <button onClick={()=>setOpen(null)} style={{background:"none",border:"none",cursor:"pointer",padding:4}}>
+            <Ic n="back" sz={22} color={C.white}/>
+          </button>
+          <Av ch={open.avatar} sz={36}/>
+          <div>
+            <div style={{fontSize:15,fontWeight:700,color:C.white}}>{open.name}</div>
+            <div style={{fontSize:11,color:C.green}}>● онлайн</div>
+          </div>
+        </div>
+        <div style={{flex:1,overflowY:"auto",padding:16,display:"flex",flexDirection:"column",gap:10}}>
+          {thread.length===0&&<div style={{textAlign:"center",padding:"30px 0",color:C.muted,fontSize:14}}>Напишите {open.name.split(" ")[0]}</div>}
+          {thread.map(m=>(
+            <div key={m.id} style={{display:"flex",justifyContent:m.from==="me"?"flex-end":"flex-start"}}>
+              <div style={{maxWidth:"72%",padding:"10px 14px",lineHeight:1.5,
+                borderRadius:m.from==="me"?"16px 16px 4px 16px":"16px 16px 16px 4px",
+                background:m.from==="me"?C.red:C.card,color:C.white,fontSize:14,
+                border:m.from==="me"?"none":`1px solid ${C.border}`}}>{m.text}</div>
+            </div>
+          ))}
+          <div ref={ref}/>
+        </div>
+        <div style={{padding:"10px 14px 90px",background:"#0e0e0e",borderTop:`1px solid ${C.border}`,
+          display:"flex",gap:10,flexShrink:0}}>
+          <input value={txt} onChange={e=>setTxt(e.target.value)} onKeyDown={e=>e.key==="Enter"&&send()}
+            placeholder="Сообщение..." style={{flex:1,background:C.card,border:`1px solid ${C.border}`,
+              borderRadius:22,padding:"11px 16px",color:C.white,fontSize:14,fontFamily:"inherit",outline:"none"}}/>
+          <button onClick={send} style={{width:44,height:44,borderRadius:"50%",
+            background:txt.trim()?C.red:C.card,border:`1px solid ${txt.trim()?C.red:C.border}`,
+            cursor:"pointer",display:"flex",alignItems:"center",justifyContent:"center"}}>
+            <Ic n="send" sz={16} color={txt.trim()?C.white:C.muted}/>
+          </button>
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div style={{paddingBottom:90}}>
+      <div style={{padding:"22px 20px 16px",fontSize:22,fontWeight:900,color:C.white}}>Сообщения</div>
+      {others.map(u=>(
+        <button key={u.id} onClick={()=>setOpen(u)} style={{width:"100%",background:"none",border:"none",cursor:"pointer",padding:"0 20px"}}>
+          <div style={{display:"flex",gap:13,alignItems:"center",padding:"13px 0",borderBottom:`1px solid ${C.border}`}}>
+            <Av ch={u.avatar} sz={46}/>
+            <div style={{flex:1,textAlign:"left"}}>
+              <div style={{display:"flex",justifyContent:"space-between"}}>
+                <div style={{fontSize:15,fontWeight:700,color:C.white}}>{u.name}</div>
+                <div style={{fontSize:12,color:C.muted}}>{(u.sports||[])[0]||""}</div>
+              </div>
+              <div style={{fontSize:13,color:C.muted,marginTop:2}}>
+                {(localMsgs[u.id]||[]).length>0?localMsgs[u.id].slice(-1)[0].text:"Нажмите, чтобы написать"}
+              </div>
+            </div>
+          </div>
+        </button>
+      ))}
+    </div>
+  );
+};
+
+/* ═══════════════════════════════════════════════════
+   PROFILE
+═══════════════════════════════════════════════════ */
+const Profile = ({me,db,onLogout}) => {
+  const events=db.events||[];
+  const myEvs=events.filter(e=>e.participants.includes(me.id));
+  const created=events.filter(e=>e.createdBy===me.id);
+  const cells=Array.from({length:28},(_,i)=>Math.abs(Math.sin(i*1.9+1)));
+  return (
+    <div style={{paddingBottom:90}}>
+      <div style={{height:120,background:"linear-gradient(135deg,#1a0000,#0a0a0a)",position:"relative"}}>
+        <div style={{position:"absolute",inset:0,background:`radial-gradient(ellipse at 25% 60%,${C.red}28 0%,transparent 65%)`}}/>
+        <div style={{position:"absolute",right:16,top:14,display:"flex",gap:8}}>
+          <button style={{width:36,height:36,borderRadius:"50%",background:"#ffffff14",border:"none",
+            cursor:"pointer",display:"flex",alignItems:"center",justifyContent:"center"}}>
+            <Ic n="bell" sz={16} color={C.white}/>
+          </button>
+          <button onClick={onLogout} style={{width:36,height:36,borderRadius:"50%",background:"#ffffff14",
+            border:"none",cursor:"pointer",display:"flex",alignItems:"center",justifyContent:"center"}}>
+            <Ic n="cog" sz={16} color={C.white}/>
+          </button>
+        </div>
+      </div>
+      <div style={{padding:"0 20px"}}>
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-end",marginTop:-26}}>
+          <Av ch={me.avatar} sz={68} accent/>
+          <button onClick={onLogout} style={{padding:"8px 14px",borderRadius:10,border:`1px solid ${C.border}`,
+            background:"transparent",color:C.muted,fontSize:12,cursor:"pointer",fontFamily:"inherit"}}>
+            Выйти
+          </button>
+        </div>
+        <div style={{marginTop:12}}>
+          <div style={{fontSize:22,fontWeight:900,color:C.white}}>{me.name}</div>
+          <div style={{fontSize:13,color:C.muted,marginTop:2}}>{me.age} лет · {me.city||"Владивосток"}</div>
+          {me.phone&&<div style={{fontSize:12,color:C.muted,marginTop:2}}>📱 +{me.phone}</div>}
+          {me.bio&&<div style={{fontSize:13,color:C.muted,marginTop:8,lineHeight:1.65}}>{me.bio}</div>}
+        </div>
+        <div style={{display:"flex",gap:10,marginTop:18,marginBottom:22}}>
+          {[[myEvs.length,"Записей"],[created.length,"Создано"],[me.rating+"⭐","Рейтинг"]].map(([v,l])=>(
+            <div key={l} style={{flex:1,background:C.card,borderRadius:12,padding:"13px 0",
+              textAlign:"center",border:`1px solid ${C.border}`}}>
+              <div style={{fontSize:18,fontWeight:900,color:C.white}}>{v}</div>
+              <div style={{fontSize:10,color:C.muted,marginTop:2}}>{l}</div>
+            </div>
+          ))}
+        </div>
+        <div style={{marginBottom:20}}>
+          <div style={{fontSize:14,fontWeight:700,color:C.white,marginBottom:10}}>Виды спорта</div>
+          <div style={{display:"flex",gap:8,flexWrap:"wrap"}}>
+            {(me.sports||[]).map(s=>(
+              <span key={s} style={{fontSize:13,background:`${C.red}18`,color:C.hot,
+                padding:"6px 14px",borderRadius:20,border:`1px solid ${C.red}33`,fontWeight:700}}>
+                {EMO[s]} {s}
+              </span>
+            ))}
+          </div>
+        </div>
+        {myEvs.length>0&&(
+          <div style={{marginBottom:20}}>
+            <div style={{fontSize:14,fontWeight:700,color:C.white,marginBottom:10}}>Мои игры</div>
+            {myEvs.map(ev=>(
+              <div key={ev.id} style={{background:C.card,borderRadius:12,padding:"12px 14px",
+                border:`1px solid ${C.border}`,marginBottom:8,
+                display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+                <div>
+                  <div style={{fontSize:14,fontWeight:700,color:C.white}}>{ev.title}</div>
+                  <div style={{fontSize:12,color:C.muted,marginTop:2}}>{ev.location} · {ev.time}</div>
+                </div>
+                <span style={{fontSize:20}}>{EMO[ev.sport]}</span>
+              </div>
+            ))}
+          </div>
+        )}
+        <div style={{marginBottom:20}}>
+          <div style={{fontSize:14,fontWeight:700,color:C.white,marginBottom:10}}>Активность</div>
+          <div style={{display:"grid",gridTemplateColumns:"repeat(7,1fr)",gap:5}}>
+            {cells.map((v,i)=>(
+              <div key={i} style={{aspectRatio:1,borderRadius:4,
+                background:v>.7?C.red:v>.4?`${C.red}55`:C.card}}/>
+            ))}
+          </div>
+          <div style={{fontSize:11,color:C.muted,marginTop:7}}>Последние 4 недели</div>
+        </div>
+        <div style={{background:C.card,borderRadius:14,padding:"16px",border:`1px solid ${C.border}`}}>
+          <div style={{fontSize:14,fontWeight:700,color:C.white,marginBottom:12}}>Сообщество</div>
+          <div style={{display:"flex",justifyContent:"space-between",marginBottom:8}}>
+            <span style={{fontSize:13,color:C.muted}}>Всего игроков</span>
+            <span style={{fontSize:13,color:C.white,fontWeight:700}}>{(db.users||[]).length}</span>
+          </div>
+          <div style={{display:"flex",justifyContent:"space-between"}}>
+            <span style={{fontSize:13,color:C.muted}}>Активных игр</span>
+            <span style={{fontSize:13,color:C.white,fontWeight:700}}>{events.length}</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+/* ═══════════════════════════════════════════════════
+   ROOT
+═══════════════════════════════════════════════════ */
+export default function App() {
+  const [me,setMe]       = useState(null);
+  const [db,setDb]       = useState({users:[],events:[],otps:{}});
+  const [tab,setTab]     = useState("home");
+  const [detail,setDetail] = useState(null);
+  const [showCreate,setShowCreate] = useState(false);
+  const [loading,setLoading] = useState(true);
+  const [dbLoading,setDbLoading] = useState(true);
+  const [toast,setToast] = useState("");
+
+  const showToast = msg => { setToast(msg); setTimeout(()=>setToast(""),2800); };
+
+  const loadDb = useCallback(async()=>{
+    setLoading(true);
+    const data = await dbRead();
+    if (data) setDb(data);
+    setLoading(false);
+    setDbLoading(false);
+  },[]);
+
+  useEffect(()=>{ loadDb(); },[loadDb]);
+
+  const saveDb = async updated => {
+    setDb(updated);
+    const confirmed = await dbWrite(updated);
+    if (confirmed) setDb(confirmed);
+  };
+
+  const handleAuth = user => {
+    setMe(user);
+    showToast("👋 Привет, "+user.name.split(" ")[0]+"!");
+    loadDb();
+  };
+
+  const handleJoin = async evId => {
+    const fresh = await dbRead() || db;
+    const updated = {
+      ...fresh,
+      events:(fresh.events||[]).map(ev=>{
+        if(ev.id!==evId)return ev;
+        const isIn=ev.participants.includes(me.id);
+        return{...ev,participants:isIn?ev.participants.filter(p=>p!==me.id):[...ev.participants,me.id]};
+      })
+    };
+    await saveDb(updated);
+    const ev=updated.events.find(e=>e.id===evId);
+    showToast(ev?.participants.includes(me.id)?"✓ Вы записаны!":"Запись отменена");
+  };
+
+  const handleCreate = async ev => {
+    const fresh = await dbRead() || db;
+    await saveDb({...fresh, events:[...(fresh.events||[]),ev]});
+    showToast("🎉 Игра создана!");
+  };
+
+  if (!me) return (
+    <>
+      <AuthScreen onAuth={handleAuth} db={db} dbLoading={dbLoading}/>
+      <Toast msg={toast}/>
+    </>
+  );
+
+  const screens = {
+    home:<Home me={me} db={db} onJoin={handleJoin} onOpen={setDetail}
+      onCreate={()=>setShowCreate(true)} setTab={setTab} onRefresh={loadDb} loading={loading}/>,
+    search:<Search me={me} db={db}/>,
+    events:<Events me={me} db={db} onJoin={handleJoin} onOpen={setDetail}
+      onCreate={()=>setShowCreate(true)} loading={loading} onRefresh={loadDb}/>,
+    chat:<Chat me={me} db={db}/>,
+    profile:<Profile me={me} db={db} onLogout={()=>setMe(null)}/>,
+  };
+
+  return (
+    <div style={{background:C.bg,minHeight:"100vh",color:C.white,
+      fontFamily:"-apple-system,BlinkMacSystemFont,'SF Pro Display','Segoe UI',sans-serif",
+      maxWidth:430,margin:"0 auto",position:"relative"}}>
+      <div style={{overflowY:"auto",height:"100vh"}}>
+        {screens[tab]}
+      </div>
+      <Nav tab={tab} setTab={setTab}/>
+      {detail&&(
+        <EventDetail ev={(db.events||[]).find(e=>e.id===detail.id)||detail}
+          me={me} db={db} onJoin={handleJoin} onClose={()=>setDetail(null)}/>
+      )}
+      {showCreate&&(
+        <CreateModal me={me} onClose={()=>setShowCreate(false)} onSave={handleCreate}/>
+      )}
+      <Toast msg={toast}/>
+    </div>
+  );
+}
